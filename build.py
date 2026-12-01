@@ -38,6 +38,16 @@ AGENCY_SHORT = {
     "RRReis Keolis": "Keolis",
     "R-net NS": "NS",
     "R-net Qbuzz": "Qbuzz",
+    "Deutsche Bahn": "DB",
+}
+# Since the 2027 timetable the feed lists the brand (what's on the signs) as agency, not the operator.
+# Per brand: line -> operator, plus train series -> operator for routes without a line number.
+BRAND_OPERATORS = {
+    "R-net": {"RS41": "Qbuzz", "S86": "NS", 7100: "Qbuzz", 7200: "Qbuzz", 8600: "NS", 8700: "NS"},
+    "Blauwnet": {"IC23": "Keolis", "RS22": "Keolis", "RS23": "Keolis",
+                 "RE20": "Arriva", "RS20": "Arriva", "RS21": "Arriva", "RS24": "Arriva"},
+    "RRReis": {"RE30": "Arriva", "RS30": "Arriva", "RS31": "Arriva", "RS32": "Arriva", "RS33": "Arriva",
+               "RS34": "Keolis"},
 }
 LINE_RE = re.compile(r"[A-Z]{1,3}\d+$")  # line codes such as RS22, RE18, IC14, ICD7, S41
 MAJOR_MIN_KM = 7.0  # a "via" station must be at least this far away to name a direction
@@ -118,6 +128,18 @@ def extract(gtfs_path, dates, cache_path):
             last = r["route_short_name"].split()[-1] if r["route_short_name"].strip() else ""
             routes[r["route_id"]] = (AGENCY_SHORT.get(name, name), last if LINE_RE.match(last) else "")
 
+    unmapped = Counter()
+
+    def operator_of(agency, line, num):
+        if agency not in BRAND_OPERATORS:
+            return agency
+        ops = BRAND_OPERATORS[agency]
+        op = ops.get(line) or (ops.get(int(num) // 100 * 100) if num.isdigit() else None)
+        if op is None:
+            unmapped[(agency, line or num)] += 1
+            return agency
+        return op
+
     service_days = defaultdict(list)
     for c in read_csv(zf, "calendar_dates.txt"):
         if c["exception_type"] == "1" and c["date"] in week_keys:
@@ -130,12 +152,14 @@ def extract(gtfs_path, dates, cache_path):
                 "num": t["trip_short_name"],
                 "headsign": t["trip_headsign"],
                 "type": t["trip_long_name"],
-                "agency": routes[t["route_id"]][0],
+                "agency": operator_of(*routes[t["route_id"]], t["trip_short_name"]),
                 "line": routes[t["route_id"]][1],
                 "dates": sorted(service_days[t["service_id"]]),
                 "stops": [],
             }
     print(f"{len(trips)} rail trips in reference period", file=sys.stderr)
+    for (brand, what), n in sorted(unmapped.items()):
+        print(f"warning: no operator for {brand} {what} ({n} trips), showing the brand", file=sys.stderr)
 
     with zf.open("stop_times.txt") as f:
         lines = io.TextIOWrapper(f, encoding="utf-8-sig")
@@ -714,7 +738,7 @@ def main():
     dates = [start + dt.timedelta(days=i) for i in range(weeks * 7)]
     print(f"Reference period {dates[0]}..{dates[-1]} ({weeks} weeks)", file=sys.stderr)
 
-    cache = f"{args.gtfs}.{start.isoformat()}.{weeks}w.v2.pickle"
+    cache = f"{args.gtfs}.{start.isoformat()}.{weeks}w.v3.pickle"
     data = extract(args.gtfs, dates, cache)
     build(data, args.out)
 
