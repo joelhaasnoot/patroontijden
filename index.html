@@ -290,9 +290,8 @@ function groups() {
     if (!byKey.has(key)) byKey.set(key, { key, rows: [] });
     byKey.get(key).rows.push(row);
   };
-  for (const orig of st.rows) {
-    const r = state.opts.minor ? orig : Object.assign({}, orig, { lines: orig.lines.filter((l) => !l.minor) });
-    r.id = rowId(orig);
+  for (const r of st.rows) {
+    r.id = rowId(r);
     let auto, title;
     if (r.night) { auto = "night"; title = "Nachtnet"; }
     else {
@@ -302,17 +301,21 @@ function groups() {
     }
     autoTitles[auto] = title;
     r.autoKey = auto;
-    if (!r.lines.length) continue;
-    add(resolve(c.moves[r.id] || auto), r);
+    // src: the table a row comes from; rows of different tables are folded together once merged
+    add(resolve(c.moves[r.id] || auto), { row: r, src: c.moves[r.id] ? "m:" + r.id : auto });
     if (state.opts.intl && r.intl && !r.night) {
       const k = "intl:" + r.via[0];
       autoTitles[k] = `Internationaal (richting ${st.names[r.via[0]] || r.via[0]})`;
-      add(resolve(k), r);
+      add(resolve(k), { row: r, src: k });
     }
   }
   const count = (g) => g.rows.reduce((n, r) => n + r.count, 0);
   const order = { dir: 0, intl: 1, night: 2 };
-  const gs = [...byKey.values()];
+  const gs = [...byKey.values()].map((g) => Object.assign(g, {
+    rows: foldRows(g.rows)
+      .map((r) => (state.opts.minor ? r : Object.assign({}, r, { lines: r.lines.filter((l) => !l.minor) })))
+      .filter((r) => r.lines.length),
+  })).filter((g) => g.rows.length);
   for (const g of gs) {
     g.kind = g.key === "night" ? "night" : g.key.startsWith("intl:") ? "intl" : "dir";
     g.autoTitle = c.created[g.key] || autoTitles[g.key] || g.key;
@@ -322,6 +325,252 @@ function groups() {
     g.rows.sort((a, b) => (a.sort[0] - b.sort[0]) || (a.sort[1] - b.sort[1]));
   }
   return gs.sort((a, b) => order[a.kind] - order[b.kind] || count(b) - count(a));
+}
+
+// ---- folding rows of merged tables (same rules and remarks as build.py) ---
+// Times are minutes since midnight of the service day (a night's times continue past 24:00), so a
+// Nachtnet train at 1.15 lines up with the xx.15 row it continues, and a short run to Nordhorn with
+// the row to Bad Bentheim it shares its minutes with.
+
+const fmtTime = (m) => { m = ((m % 1440) + 1440) % 1440; return `${Math.floor(m / 60)}.${String(m % 60).padStart(2, "0")}`; };
+const hourFrom = (m) => `${Math.floor(m / 60) % 24}:00`;
+const hourUntil = (m) => { const h = Math.floor(m / 60) + 1; return h === 24 ? "24:00" : `${h % 24}:00`; };
+const nightSort = (m) => { m %= 1440; return m < 360 ? m + 1440 : m; };
+const uniqSorted = (ts) => [...new Set(ts)].sort((a, b) => a - b);
+function median(xs) {
+  const s = [...xs].sort((a, b) => a - b), n = s.length;
+  return n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2;
+}
+
+function dayRanges(days, night) {
+  days = uniqSorted(days);
+  if (days.length === 7) { return night ? "elke nacht" : "dagelijks"; }
+  const runs = [];
+  let cur = [days[0]];
+  for (const d of days.slice(1)) {
+    if (d === cur.at(-1) + 1) { cur.push(d); } else { runs.push(cur); cur = [d]; }
+  }
+  runs.push(cur);
+  if (runs.length > 1 && runs[0][0] === 0 && runs.at(-1).at(-1) === 6) { runs[0] = [...runs.pop(), ...runs[0]]; }
+  const parts = runs.map((r) => r.length === 1 ? DAYS[r[0]]
+    : r.length === 2 && !(r[0] === 5 && r[1] === 6) ? `${DAYS[r[0]]} + ${DAYS[r[1]]}` : `${DAYS[r[0]]}-${DAYS[r.at(-1)]}`);
+  if (night) {
+    if (parts.length === 2 && !(parts[0] + parts[1]).includes("-")) { return `${parts[0]}- en ${parts[1]}-nacht`; }
+    return parts.join(" + ") + "-nacht";
+  }
+  return parts.join(" + ");
+}
+
+function headwayOf(byDay) {
+  const diffs = [];
+  for (const raw of byDay.values()) {
+    const ts = uniqSorted(raw);
+    for (let i = 1; i < ts.length; i++) { diffs.push(ts[i] - ts[i - 1]); }
+  }
+  return diffs.length ? Math.max(30, median(diffs)) : 60;
+}
+
+// port of build.py describe(): {weekday: [minutes]} -> validity remark ('' when it runs all day, every day)
+function describe(own, union, ref, night) {
+  const hw = headwayOf(union), tol = hw * 1.5;
+  let desc = new Map();
+  for (const [d, raw] of own) {
+    const ts = uniqSorted(raw);
+    const diffs = ts.slice(1).map((t, i) => t - ts[i]);
+    if (!night && ts.length <= 6 && (ts.length <= 2 || Math.min(...diffs) >= 110)) {
+      desc.set(d, "om " + ts.map(fmtTime).join(", "));
+      continue;
+    }
+    if (night) {
+      desc.set(d, [nightSort(ts[0]), nightSort(ts.at(-1)), ts.length === 1]);
+      continue;
+    }
+    const u = uniqSorted(union.get(d));
+    const spans = [];
+    let cur = [ts[0]];
+    for (const t of ts.slice(1)) {
+      const gap = t - cur.at(-1);
+      const others = u.filter((x) => cur.at(-1) < x && x < t).length;
+      if (gap > tol && !(others === 1 && gap <= hw * 2.5)) { spans.push(cur); cur = [t]; } else { cur.push(t); }
+    }
+    spans.push(cur);
+    // a lone early or late extra train is not part of the hourly pattern
+    if (spans.some((sp) => sp.length > 1)) {
+      if (spans[0].length === 1) { spans.shift(); }
+      if (spans.at(-1).length === 1) { spans.pop(); }
+    }
+    const [first, last] = ref.get(d) || [u[0], u.at(-1)];
+    if (spans.length > 3) {
+      desc.set(d, `${hourFrom(ts[0])}-${hourUntil(ts.at(-1))} (${ts.length}x)`);
+      continue;
+    }
+    let parts = spans.map((sp) => {
+      const atStart = sp[0] - first <= tol, atEnd = last - sp.at(-1) <= tol;
+      if (sp.length === 1) { return `om ${fmtTime(sp[0])}`; }
+      if (atStart && atEnd) { return ""; }
+      if (atStart) { return `tot ${hourUntil(sp.at(-1))}`; }
+      if (atEnd) { return `na ${hourFrom(sp[0])}`; }
+      return `${hourFrom(sp[0])}-${hourUntil(sp.at(-1))}`;
+    });
+    if (parts.length > 1 && parts.every((p) => p.startsWith("om "))) { parts = ["om " + parts.map((p) => p.slice(3)).join(", ")]; }
+    desc.set(d, parts.filter(Boolean).join(" & "));
+  }
+  if (night) {
+    // nights whose first/last trains differ by a few minutes are the same pattern
+    const clusters = [];
+    for (const [d, [lo, hi, single]] of [...desc].sort((a, b) => a[0] - b[0])) {
+      const c = clusters.find((c) => Math.floor(c.lo / 60) === Math.floor(lo / 60)
+        && Math.floor(c.hi / 60) === Math.floor(hi / 60) && c.single === single);
+      if (c) { c.days.push(d); c.lo = Math.min(c.lo, lo); c.hi = Math.max(c.hi, hi); }
+      else { clusters.push({ lo, hi, single, days: [d] }); }
+    }
+    desc = new Map();
+    for (const c of clusters) {
+      const text = c.single ? `om ${fmtTime(c.lo)}` : `${hourFrom(c.lo)}-${hourUntil(c.hi)}`;
+      for (const d of c.days) { desc.set(d, text); }
+    }
+  }
+  const groups = new Map();
+  for (const [d, text] of desc) {
+    if (!groups.has(text)) { groups.set(text, []); }
+    groups.get(text).push(d);
+  }
+  let remark;
+  if (!night && groups.size === 1 && groups.has("") && desc.size === 7) {
+    remark = "";
+  } else {
+    remark = [...groups].sort((a, b) => Math.min(...a[1]) - Math.min(...b[1])).map(([text, ds]) => {
+      const label = dayRanges(ds, night);
+      return label === "dagelijks" && text ? text : `${label} ${text}`.trim();
+    }).join("; ");
+  }
+  if (hw >= 110 && !night && !remark.startsWith("om ") && !remark.startsWith("1x") && !remark.includes(" om ")
+      && median([...own.values()].map((v) => v.length)) > 2) {
+    remark = "1x/2 uur" + (remark ? "; " + remark : "");
+  }
+  return remark;
+}
+
+// "Vertrek" column and sort key of a row, from all its departures by weekday
+function vertrekOf(byDay, night) {
+  const all = [...byDay.values()].flat();
+  const allTimes = uniqSorted(all.map((t) => t % 1440));
+  const perDay = Math.max(...[...byDay.values()].map((v) => new Set(v).size));
+  if (perDay === 1 && allTimes.length <= 2 || allTimes.length === 1) {
+    const ts = allTimes.sort((a, b) => nightSort(a) - nightSort(b));
+    return [ts.map(fmtTime).join("/"), [night ? 1 : 0, night ? nightSort(ts[0]) : ts[0] + 60]];
+  }
+  let ms = uniqSorted(all.map((t) => t % 60));
+  if (ms.at(-1) - ms[0] > 30) { ms = [...ms.filter((m) => m > 30), ...ms.filter((m) => m <= 30)]; } // .59/.00
+  const sort = [night ? 1 : 0, ms[0] > 30 && ms.at(-1) < 30 ? ms[0] - 60 : ms[0]];
+  if (night) { sort[1] -= 1440; }
+  return [ms.map((m) => "." + String(m).padStart(2, "0")).join("/"), sort];
+}
+
+// port of build.py plat_join() for platform strings such as "15/16" or "4a/b"
+function joinPlatforms(...spoors) {
+  const ps = new Set();
+  for (const s of spoors) {
+    let num = "";
+    for (const p of String(s).split("/").filter(Boolean)) {
+      const m = p.match(/^(\d+)/);
+      if (m) { num = m[1]; ps.add(p); } else { ps.add(/^[a-z]+$/.test(p) ? num + p : p); }
+    }
+  }
+  const key = (p) => { const m = p.match(/^(\d+)(.*)$/); return m ? [+m[1], m[2]] : [999, p]; };
+  const list = [...ps].filter((p) => !(/^\d+$/.test(p) && [...ps].some((q) => q !== p && new RegExp(`^${p}[a-z]$`).test(q))))
+    .sort((a, b) => { const [x, s] = key(a), [y, t] = key(b); return x - y || (s < t ? -1 : s > t ? 1 : 0); });
+  const out = [];
+  let prev = null;
+  for (const p of list) {
+    const m = p.match(/^(\d+)([a-z]+)$/);
+    if (m && m[1] === prev) { out.push(m[2]); } else { out.push(p); prev = m ? m[1] : null; }
+  }
+  return out.join("/");
+}
+
+const dayMap = (times) => new Map(Object.entries(times).map(([d, ts]) => [DAYS.indexOf(d), ts]));
+const rowMinutes = (r) => new Set(r.lines.flatMap((l) => Object.values(l.times).flat()).map((t) => t % 60));
+const rowSlots = (r) => new Set(r.lines.flatMap((l) => Object.entries(l.times).flatMap(([d, ts]) => ts.map((t) => `${d}${Math.floor(t / 20)}`))));
+const splitSet = (s) => new Set(String(s || "").split("/").filter(Boolean));
+const sameSet = (a, b) => a.size === b.size && [...a].every((x) => b.has(x));
+
+// may two rows from different tables become one (build.py, step 2: same service, minutes ≤ 3 apart, never at the same time)
+function canFold(a, b) {
+  if (a.soort !== b.soort || a.vervoerder !== b.vervoerder) { return false; }
+  const ma = [...rowMinutes(a)], mb = [...rowMinutes(b)];
+  const dist = Math.min(...ma.flatMap((x) => mb.map((y) => Math.min(Math.abs(x - y), 60 - Math.abs(x - y)))));
+  if (dist > 3) { return false; }
+  if (!sameSet(splitSet(a.serie), splitSet(b.serie))
+      && (a.lines[0].dest !== b.lines[0].dest || Math.min(a.count, b.count) < 20)) { return false; }
+  const sb = rowSlots(b);
+  return ![...rowSlots(a)].some((s) => sb.has(s));
+}
+
+function foldTwo(a, b) {
+  const night = a.night && b.night;
+  const big = a.count >= b.count ? a : b;
+  const byDest = new Map();
+  for (const r of [a, b]) {
+    for (const l of r.lines) {
+      if (!byDest.has(l.dest)) { byDest.set(l.dest, new Map()); }
+      const m = byDest.get(l.dest);
+      for (const [d, ts] of dayMap(l.times)) { m.set(d, [...(m.get(d) || []), ...ts]); }
+    }
+  }
+  const union = new Map(), ref = new Map();
+  for (const own of byDest.values()) {
+    for (const [d, ts] of own) { union.set(d, [...(union.get(d) || []), ...ts]); }
+  }
+  for (const r of [a, b]) {
+    for (const [d, [lo, hi]] of dayMap(r.ref || {})) {
+      const cur = ref.get(d);
+      ref.set(d, cur ? [Math.min(cur[0], lo), Math.max(cur[1], hi)] : [lo, hi]);
+    }
+  }
+  const total = (own) => [...own.values()].reduce((n, ts) => n + new Set(ts).size, 0);
+  const lines = [...byDest].sort((x, y) => total(y[1]) - total(x[1])).map(([dest, own]) => {
+    const all = [...own.values()].flat();
+    const edge = all.every((t) => !(t % 1440 >= 390 && t % 1440 < 1380));
+    return {
+      dest,
+      opm: describe(own, union, ref, night),
+      minor: total(own) <= 7 && edge && !night,
+      times: Object.fromEntries([...own].sort((x, y) => x[0] - y[0]).map(([d, ts]) => [DAYS[d], uniqSorted(ts)])),
+    };
+  });
+  const [vertrek, sort] = vertrekOf(union, night);
+  return Object.assign({}, big, {
+    vertrek, sort, lines, night,
+    serie: [...new Set([...splitSet(a.serie), ...splitSet(b.serie)])].sort().join("/"),
+    lijn: [...new Set([...splitSet(a.lijn), ...splitSet(b.lijn)])].sort().join("/"),
+    spoor: a.spoor === b.spoor ? a.spoor : joinPlatforms(a.spoor, b.spoor),
+    minor: lines.every((l) => l.minor),
+    intl: a.intl || b.intl,
+    count: a.count + b.count,
+    ref: Object.fromEntries([...ref].map(([d, span]) => [DAYS[d], span])),
+    parts: [...(a.parts || [a]), ...(b.parts || [b])],
+  });
+}
+
+// items: [{row, src}] -> rows, with rows from different source tables folded where they fit one pattern
+function foldRows(items) {
+  items = items.map((it) => ({ row: it.row, srcs: new Set([it.src]) }));
+  let merged = true;
+  while (merged) {
+    merged = false;
+    outer: for (let i = 0; i < items.length; i++) {
+      for (let j = i + 1; j < items.length; j++) {
+        const a = items[i], b = items[j];
+        if ([...a.srcs].some((s) => b.srcs.has(s)) || !canFold(a.row, b.row)) { continue; }
+        items[i] = { row: foldTwo(a.row, b.row), srcs: new Set([...a.srcs, ...b.srcs]) };
+        items.splice(j, 1);
+        merged = true;
+        break outer;
+      }
+    }
+  }
+  return items.map((it) => it.row);
 }
 
 function destSummary(g) {
@@ -379,7 +628,7 @@ function render() {
       </tr></thead><tbody>`;
     g.rows.forEach((r, ri) => {
       const minor = r.lines.every((l) => l.minor);
-      const moved = !!state.custom.moves[r.id];
+      const moved = (r.parts || [r]).some((p) => state.custom.moves[p.id]);
       const n = r.lines.length, rs = n > 1 ? ` rowspan="${n}"` : "";
       r.lines.forEach((l, li) => {
         const cls = `main${minor ? " minor" : ""}${li ? " sub" : ""}${li === n - 1 ? " last" : ""}`;
@@ -465,7 +714,8 @@ function toggleDetail(tr) {
   const r = g.rows[+tr.dataset.r];
   const names = state.station.names;
   const via = r.via.map((c) => names[c] || c).join(" → ");
-  const moved = state.custom.moves[r.id];
+  const parts = r.parts || [r];
+  const moved = parts.some((p) => state.custom.moves[p.id]);
   const options = state.groups.filter((o) => o.kind !== "intl")
     .map((o) => `<option value="${esc(o.key)}"${o === g ? " selected" : ""}>${esc(o.title)}</option>`).join("");
   const cols = tr.closest("table").tHead.rows[0].cells.length;
@@ -477,7 +727,7 @@ function toggleDetail(tr) {
   for (const l of r.lines) {
     html += `<table><tr><th colspan="2">${esc(l.dest)}${l.minor ? ' <span class="badge">randuur</span>' : ""}</th></tr>`;
     for (const d of DAYS) {
-      if (l.times[d]) html += `<tr><th>${d}</th><td>${l.times[d].map(esc).join("  ")}</td></tr>`;
+      if (l.times[d]) html += `<tr><th>${d}</th><td>${l.times[d].map(fmtTime).join("  ")}</td></tr>`;
     }
     html += `</table>`;
   }
@@ -493,8 +743,10 @@ function toggleDetail(tr) {
       key = "c:" + Date.now().toString(36);
       state.custom.created[key] = name.trim();
     }
-    if (key === "__auto" || key === r.autoKey) delete state.custom.moves[r.id];
-    else state.custom.moves[r.id] = key;
+    // a folded row moves with all the rows it was made of
+    for (const p of parts) {
+      if (key === "__auto" || key === p.autoKey) { delete state.custom.moves[p.id]; } else { state.custom.moves[p.id] = key; }
+    }
     // drop custom groups that became empty
     const used = new Set([...Object.values(state.custom.moves), ...Object.values(state.custom.merges)]);
     for (const k of Object.keys(state.custom.created)) if (!used.has(k)) delete state.custom.created[k];
