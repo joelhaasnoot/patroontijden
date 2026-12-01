@@ -645,9 +645,12 @@ def patterns_for_station(ds):
                 "dest": dest,
                 "opm": describe(own, union, ref_by_day, night),
                 "minor": n <= 7 and edge and not night,
-                "times": {DAYS[wd]: [fmt_time(t) for t in sorted(set(ts), key=night_sort if night else None)]
+                # minutes since midnight of the (service) day; a night's times continue past 24:00
+                "times": {DAYS[wd]: sorted({night_sort(t) if night else t for t in ts})
                           for wd, ts in sorted(own.items())},
             })
+        if night:
+            ref_by_day = {wd: (min(map(night_sort, ts)), max(map(night_sort, ts))) for wd, ts in union.items()}
 
         all_times = {t % 1440 for ts in union.values() for t in ts}
         per_day = max(len(set(v)) for v in union.values())
@@ -682,6 +685,8 @@ def patterns_for_station(ds):
             # stations called at or passed, in order (for naming the direction)
             "path": list(Counter(it["path"] for it in items).most_common(1)[0][0]),
             "count": sum(len(v) for v in union.values()),
+            # span per weekday the remarks are measured against (to redo them when tables are merged)
+            "ref": {DAYS[wd]: list(span) for wd, span in sorted(ref_by_day.items())},
         })
     out.sort(key=lambda r: r["sort"])
     return out
